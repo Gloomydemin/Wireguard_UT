@@ -357,7 +357,7 @@ class Interface:
             log.error(err)
             return err
 
-        addr_list = [a for a in re.split(r'[\\s,]+', ip_raw) if a]
+        addr_list = [a for a in re.split(r'[\s,]+', ip_raw) if a]
 
         # Replace the first address, add the rest (so multi-IP configs work)
         sudo_run(['ip', 'address', 'replace', addr_list[0], 'dev', interface_name])
@@ -368,7 +368,7 @@ class Interface:
         pre_up = (profile.get('pre_up') or '').strip()
         safe_preup = profile.get('safe_preup', True)
         if pre_up:
-            for cmd in [c.strip() for c in re.split(r'[;\\n]+', pre_up) if c.strip()]:
+            for cmd in [c.strip() for c in re.split(r'[;\n]+', pre_up) if c.strip()]:
                 log.info('Running PreUp: %s', cmd)
                 if safe_preup:
                     args, err = _validate_preup_command(cmd, "PreUp")
@@ -477,7 +477,7 @@ class Interface:
         # PostUp hooks (wg-quick compatible)
         post_up = (profile.get('post_up') or '').strip()
         if post_up:
-            for cmd in [c.strip() for c in re.split(r'[;\\n]+', post_up) if c.strip()]:
+            for cmd in [c.strip() for c in re.split(r'[;\n]+', post_up) if c.strip()]:
                 log.info('Running PostUp: %s', cmd)
                 if safe_preup:
                     args, err = _validate_preup_command(cmd, "PostUp")
@@ -530,7 +530,7 @@ class Interface:
         # PreDown hooks (wg-quick compatible)
         pre_down = (profile.get('pre_down') or '').strip() if profile else ""
         if pre_down:
-            for cmd in [c.strip() for c in re.split(r'[;\\n]+', pre_down) if c.strip()]:
+            for cmd in [c.strip() for c in re.split(r'[;\n]+', pre_down) if c.strip()]:
                 log.info('Running PreDown: %s', cmd)
                 if safe_preup:
                     args, err = _validate_preup_command(cmd, "PreDown")
@@ -607,7 +607,7 @@ class Interface:
         # PostDown hooks (wg-quick compatible)
         post_down = (profile.get('post_down') or '').strip() if profile else ""
         if post_down:
-            for cmd in [c.strip() for c in re.split(r'[;\\n]+', post_down) if c.strip()]:
+            for cmd in [c.strip() for c in re.split(r'[;\n]+', post_down) if c.strip()]:
                 log.info('Running PostDown: %s', cmd)
                 if safe_preup:
                     args, err = _validate_preup_command(cmd, "PostDown")
