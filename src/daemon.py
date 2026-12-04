@@ -71,6 +71,18 @@ def get_preferred_def_route():
     return (_get_default_gw_ipv4(), _get_default_gw_ipv6())
 
 
+def get_nm_dns_state():
+    """Cheap fingerprint of NetworkManager's DNS state (no root needed)."""
+    state = []
+    for path in interface.NM_DNS_STATE_FILES:
+        try:
+            st = path.stat()
+            state.append((st.st_mtime_ns, st.st_size))
+        except OSError:
+            state.append(None)
+    return tuple(state)
+
+
 def keep_tunnel(profile_name, sudo_pwd):
 
     _vpn = vpn.Vpn()
@@ -91,15 +103,25 @@ def keep_tunnel(profile_name, sudo_pwd):
     _vpn.interface.config_interface(profile, CONFIG_FILE)
     log.info('Tunnel is up')
 
+    dns_state = get_nm_dns_state()
     while interface_file.exists():
         new_route = get_preferred_def_route()
-        if route == new_route:
-            log.debug('Routes did not change, sleeping')
-            time.sleep(2)
+        if route != new_route:
+            log.info('New route via %s, reconfiguring interface', new_route)
+            route = new_route
+            _vpn.interface.config_interface(profile, CONFIG_FILE)
+            dns_state = get_nm_dns_state()
             continue
-        log.info('New route via %s, reconfiguring interface', new_route)
-        route = new_route
-        _vpn.interface.config_interface(profile, CONFIG_FILE)
+        new_dns_state = get_nm_dns_state()
+        if new_dns_state != dns_state:
+            # NetworkManager pushed its own DNS servers again (network change,
+            # dnsmasq restart, ...); put the tunnel's servers back.
+            log.info('System DNS configuration changed, re-applying tunnel DNS')
+            dns_state = new_dns_state
+            _vpn.interface.apply_dns(profile)
+            continue
+        log.debug('Routes did not change, sleeping')
+        time.sleep(2)
     log.info("Interface %s no longer exists. Exiting", interface_name)
 
 def bring_up_interface(interface_name, sudo_pwd):

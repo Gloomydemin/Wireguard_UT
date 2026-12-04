@@ -18,6 +18,27 @@ WG_PATH = resolve_vendor_binary("wg")
 WIREGUARD_GO_PATH = resolve_vendor_binary("wireguard")
 log = logging.getLogger(__name__)
 
+# Protocol tag for the routes we add. Without it routes get "proto boot", and
+# Ubuntu Touch's NetworkManager dispatcher script (02default_route_workaround)
+# runs `ip route flush proto boot` on every NM event, deleting e.g. the endpoint
+# route right after the tunnel comes up.
+ROUTE_PROTO = 'static'
+
+# Upper bound (seconds) for `wg setconf`, which blocks while resolving endpoints
+SETCONF_TIMEOUT = 20
+
+# NetworkManager's private dnsmasq (used on Ubuntu Touch instead of systemd-resolved)
+NM_RUN_DIR = Path('/run/NetworkManager')
+NM_DNSMASQ_PID = NM_RUN_DIR / 'dnsmasq.pid'
+NM_DNSMASQ_BUS = 'org.freedesktop.NetworkManager.dnsmasq'
+NM_DNSMASQ_PATH = '/uk/org/thekelleys/dnsmasq'
+# Files NetworkManager rewrites whenever it (re)configures DNS; watched by the daemon
+NM_DNS_STATE_FILES = (NM_RUN_DIR / 'no-stub-resolv.conf', NM_DNSMASQ_PID)
+
+
+def _split_dns_servers(value):
+    return [d.strip() for d in (value or '').split(',') if d.strip()]
+
 SAFE_PREUP_ALLOWED = {
     "ip",
     "iptables",
@@ -295,6 +316,83 @@ class Interface:
         return ifaces
 
 
+    # ---------- DNS helpers ----------
+
+    def _sudo_quiet(self, cmd):
+        return subprocess.run(
+            self._sudo_cmd() + cmd,
+            input=self._sudo_input(),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=False,
+        )
+
+    @staticmethod
+    def dns_backend():
+        """Return which resolver stack manages DNS on this system.
+
+        'resolved'  - systemd-resolved is running (desktop Ubuntu etc.)
+        'nm-dnsmasq' - NetworkManager runs a private dnsmasq (Ubuntu Touch)
+        None        - nothing we know how to configure
+        """
+        if shutil.which('resolvectl'):
+            try:
+                if subprocess.run(['systemctl', 'is-active', '--quiet', 'systemd-resolved'],
+                                  check=False).returncode == 0:
+                    return 'resolved'
+            except FileNotFoundError:
+                pass
+        if NM_DNSMASQ_PID.exists() and shutil.which('busctl'):
+            return 'nm-dnsmasq'
+        return None
+
+    def apply_dns(self, profile):
+        interface_name = profile['interface_name']
+        dns_servers = _split_dns_servers(profile.get('dns_servers', ''))
+        if not dns_servers:
+            return
+        backend = self.dns_backend()
+        if backend == 'resolved':
+            res = self._sudo_quiet(['resolvectl', 'dns', interface_name] + dns_servers)
+            res2 = self._sudo_quiet(['resolvectl', 'domain', interface_name, '~.'])
+            ok = res.returncode == 0 and res2.returncode == 0
+            err = (res.stderr or b'') + (res2.stderr or b'')
+        elif backend == 'nm-dnsmasq':
+            # Replace NetworkManager's upstream servers in its dnsmasq instance.
+            # SetServersEx takes aas: one [server, domain...] entry per server;
+            # a server without domains is used for all queries.
+            args = []
+            for server in dns_servers:
+                args += ['1', server]
+            res = self._sudo_quiet([
+                'busctl', 'call',
+                NM_DNSMASQ_BUS, NM_DNSMASQ_PATH, NM_DNSMASQ_BUS,
+                'SetServersEx', 'aas', str(len(dns_servers)),
+            ] + args)
+            ok = res.returncode == 0
+            err = res.stderr or b''
+        else:
+            log.warning('No supported DNS resolver found; skipping DNS setup for %s', interface_name)
+            return
+        if ok:
+            log.info('DNS configured for %s via %s: %s', interface_name, backend, ', '.join(dns_servers))
+        else:
+            log.warning('DNS setup via %s failed for %s: %s',
+                        backend, interface_name, err.decode(errors='ignore').strip())
+
+    def restore_dns(self, interface_name, profile=None):
+        backend = self.dns_backend()
+        if backend == 'resolved':
+            self._sudo_quiet(['resolvectl', 'revert', interface_name])
+        elif backend == 'nm-dnsmasq':
+            if profile is not None and not _split_dns_servers(profile.get('dns_servers', '')):
+                return
+            # Restarting NM's DNS plugin makes it push its own servers again.
+            res = self._sudo_quiet(['nmcli', 'general', 'reload', 'dns-full'])
+            if res.returncode != 0:
+                log.warning('Failed to restore NetworkManager DNS: %s',
+                            (res.stderr or b'').decode(errors='ignore').strip())
+
     def config_interface(self, profile, config_file):
         interface_name = profile['interface_name']
         log.info('Configuring interface %s', interface_name)
@@ -332,13 +430,21 @@ class Interface:
                 os.chmod(tmp_path, 0o600)
             except Exception:
                 pass
+            # wg resolves endpoint hostnames itself and keeps retrying for a
+            # long time when DNS is unavailable; cap it so the UI doesn't hang.
             p = subprocess.Popen(
-                self._sudo_cmd() + [str(WG_PATH), 'setconf', interface_name, tmp_path],
+                self._sudo_cmd() + ['/usr/bin/timeout', str(SETCONF_TIMEOUT),
+                                    str(WG_PATH), 'setconf', interface_name, tmp_path],
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
             )
             stdout, stderr = p.communicate(input=self._sudo_input())
+            if p.returncode == 124:
+                err = (f'Timed out configuring {interface_name}: could not resolve the '
+                       'peer endpoint. Check that this device has a working internet connection.')
+                log.error(err)
+                return err
             if p.returncode != 0:
                 err = (stderr or b'').decode(errors='ignore')
                 log.error(err)
@@ -357,7 +463,7 @@ class Interface:
             log.error(err)
             return err
 
-        addr_list = [a for a in re.split(r'[\\s,]+', ip_raw) if a]
+        addr_list = [a for a in re.split(r'[\s,]+', ip_raw) if a]
 
         # Replace the first address, add the rest (so multi-IP configs work)
         sudo_run(['ip', 'address', 'replace', addr_list[0], 'dev', interface_name])
@@ -368,7 +474,7 @@ class Interface:
         pre_up = (profile.get('pre_up') or '').strip()
         safe_preup = profile.get('safe_preup', True)
         if pre_up:
-            for cmd in [c.strip() for c in re.split(r'[;\\n]+', pre_up) if c.strip()]:
+            for cmd in [c.strip() for c in re.split(r'[;\n]+', pre_up) if c.strip()]:
                 log.info('Running PreUp: %s', cmd)
                 if safe_preup:
                     args, err = _validate_preup_command(cmd, "PreUp")
@@ -409,7 +515,7 @@ class Interface:
                                 'ip', '-6', 'route', 'replace',
                                 f'{endpoint_ip}/128',
                                 'via', default_gw_v6,
-                                'dev', real_iface_v6
+                                'dev', real_iface_v6, 'proto', ROUTE_PROTO
                             ], check=False)
                             log.info('Endpoint IPv6 route added: %s via %s (%s)', endpoint_ip, default_gw_v6, real_iface_v6)
                     else:
@@ -418,7 +524,7 @@ class Interface:
                                 'ip', 'route', 'replace',
                                 f'{endpoint_ip}/32',
                                 'via', default_gw,
-                                'dev', real_iface
+                                'dev', real_iface, 'proto', ROUTE_PROTO
                             ], check=False)
                             log.info('Endpoint IPv4 route added: %s via %s (%s)', endpoint_ip, default_gw, real_iface)
                 except Exception as e:
@@ -439,30 +545,20 @@ class Interface:
                     add_default_v6 = True
                     continue
                 if ':' in prefix:
-                    sudo_run(['ip', '-6', 'route', 'replace', prefix, 'dev', interface_name], check=False)
+                    sudo_run(['ip', '-6', 'route', 'replace', prefix, 'dev', interface_name, 'proto', ROUTE_PROTO], check=False)
                 else:
-                    sudo_run(['ip', 'route', 'replace', prefix, 'dev', interface_name], check=False)
+                    sudo_run(['ip', 'route', 'replace', prefix, 'dev', interface_name, 'proto', ROUTE_PROTO], check=False)
 
         # 7. default route via wg
         if add_default_v4:
-            sudo_run(['ip', 'route', 'replace', 'default', 'dev', interface_name], check=False)
+            sudo_run(['ip', 'route', 'replace', 'default', 'dev', interface_name, 'proto', ROUTE_PROTO], check=False)
             log.info('Default IPv4 route via %s enabled', interface_name)
         if add_default_v6:
-            sudo_run(['ip', '-6', 'route', 'replace', 'default', 'dev', interface_name], check=False)
+            sudo_run(['ip', '-6', 'route', 'replace', 'default', 'dev', interface_name, 'proto', ROUTE_PROTO], check=False)
             log.info('Default IPv6 route via %s enabled', interface_name)
 
         # ---------- DNS ----------
-        dns_servers = [dns.strip() for dns in profile.get('dns_servers', '').split(',') if dns.strip()]
-        if dns_servers:
-            if Path('/usr/bin/resolvectl').exists():
-                res = sudo_run(['resolvectl', 'dns', interface_name] + dns_servers, check=False)
-                res2 = sudo_run(['resolvectl', 'domain', interface_name, '~.'], check=False)
-                if res.returncode != 0 or res2.returncode != 0:
-                    log.warning('resolvectl failed for %s', interface_name)
-                else:
-                    log.info('DNS configured for %s', interface_name)
-            else:
-                log.warning('resolvectl not found; skipping DNS setup for %s', interface_name)
+        self.apply_dns(profile)
 
         # ---------- EXTRA ROUTES ----------
         for extra_route in profile.get('extra_routes', '').split(','):
@@ -470,14 +566,14 @@ class Interface:
             if not extra_route:
                 continue
             if ':' in extra_route:
-                sudo_run(['ip', '-6', 'route', 'replace', extra_route, 'dev', interface_name], check=False)
+                sudo_run(['ip', '-6', 'route', 'replace', extra_route, 'dev', interface_name, 'proto', ROUTE_PROTO], check=False)
             else:
-                sudo_run(['ip', 'route', 'replace', extra_route, 'dev', interface_name], check=False)
+                sudo_run(['ip', 'route', 'replace', extra_route, 'dev', interface_name, 'proto', ROUTE_PROTO], check=False)
 
         # PostUp hooks (wg-quick compatible)
         post_up = (profile.get('post_up') or '').strip()
         if post_up:
-            for cmd in [c.strip() for c in re.split(r'[;\\n]+', post_up) if c.strip()]:
+            for cmd in [c.strip() for c in re.split(r'[;\n]+', post_up) if c.strip()]:
                 log.info('Running PostUp: %s', cmd)
                 if safe_preup:
                     args, err = _validate_preup_command(cmd, "PostUp")
@@ -530,7 +626,7 @@ class Interface:
         # PreDown hooks (wg-quick compatible)
         pre_down = (profile.get('pre_down') or '').strip() if profile else ""
         if pre_down:
-            for cmd in [c.strip() for c in re.split(r'[;\\n]+', pre_down) if c.strip()]:
+            for cmd in [c.strip() for c in re.split(r'[;\n]+', pre_down) if c.strip()]:
                 log.info('Running PreDown: %s', cmd)
                 if safe_preup:
                     args, err = _validate_preup_command(cmd, "PreDown")
@@ -556,9 +652,14 @@ class Interface:
         if iface_exists:
             sudo_run(['ip', 'route', 'flush', 'dev', interface_name])
             sudo_run(['ip', '-6', 'route', 'flush', 'dev', interface_name], check=False)
-            sudo_run(['resolvectl', 'revert', interface_name])
             sudo_run(['ip', 'link', 'set', 'down', 'dev', interface_name])
             sudo_run(['ip', 'link', 'del', 'dev', interface_name])
+
+        # Hand DNS back to the system resolver (also when the interface already vanished)
+        try:
+            self.restore_dns(interface_name, profile or None)
+        except Exception as e:
+            log.warning('Failed to restore DNS: %s', e)
 
         # Drop endpoint routes via physical interface
         default_gw = self.get_default_gateway()
@@ -607,7 +708,7 @@ class Interface:
         # PostDown hooks (wg-quick compatible)
         post_down = (profile.get('post_down') or '').strip() if profile else ""
         if post_down:
-            for cmd in [c.strip() for c in re.split(r'[;\\n]+', post_down) if c.strip()]:
+            for cmd in [c.strip() for c in re.split(r'[;\n]+', post_down) if c.strip()]:
                 log.info('Running PostDown: %s', cmd)
                 if safe_preup:
                     args, err = _validate_preup_command(cmd, "PostDown")
